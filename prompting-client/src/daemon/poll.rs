@@ -16,8 +16,8 @@ use std::time::Duration;
 use tokio::{sync::mpsc::UnboundedSender, time::sleep};
 use tracing::{debug, error, info, warn};
 
-const MAX_POLL_RETRIES: usize = 3;
-const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(200);
+const RETRY_BASE: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 
 #[cached(
     time = 3600,  // seconds
@@ -63,39 +63,36 @@ impl PollLoop {
             self.handle_outstanding_prompts().await;
         }
 
-        let mut retries = 0;
+        let mut retry_delay = RETRY_BASE;
 
         while self.running {
             debug!("polling for notices");
             let notices = match self.client.pending_prompt_notices().await {
-                Ok(notices) => notices,
+                Ok(notices) => {
+                    retry_delay = RETRY_BASE;
+                    notices
+                }
 
+                // Prompting was disabled while we were running. Exit so systemd
+                // restarts us through the normal startup path, which will check
+                // whether prompting is still enabled/supported.
                 Err(Error::SnapdError {
                     status: StatusCode::FORBIDDEN,
                     ..
-                }) => {
-                    // If we're now getting permission denied after initially starting cleanly
-                    // then we trigger a restart with snapd so that our startup checks can run
-                    // again and we avoid spinning if snapd is now reporting that prompting is not
-                    // enabled / supported.
-                    exit_with(ExitStatus::Failure);
-                }
+                }) => exit_with(ExitStatus::Failure),
 
-                Err(error) if retries < MAX_POLL_RETRIES => {
-                    error!(%error, "unable to pull prompt ids: retrying");
-                    self.client.exit_if_prompting_not_enabled().await?;
-                    sleep(RETRY_SLEEP_DURATION).await;
-                    retries += 1;
-                    continue;
-                }
-
+                // Any other error (connection reset, socket gone, unexpected
+                // response, ...): log it, back off, and retry. We never exit here
+                // because snapd restarts are transient and we don't want to
+                // trigger systemd's restart-rate limit.
                 Err(error) => {
-                    error!(%error, "retries exceeded trying to establish notices long poll: exiting");
-                    exit_with(ExitStatus::Failure);
+                    warn!(%error, "error polling snapd, retrying in {}s", retry_delay.as_secs());
+                    sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(RETRY_MAX);
+                    continue;
                 }
             };
 
-            retries = 0;
             debug!(?notices, "processing notices");
             for notice in notices {
                 match notice {
